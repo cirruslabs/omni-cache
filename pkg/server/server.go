@@ -28,6 +28,8 @@ import (
 )
 
 const (
+	MaxConnsPerHost = 256
+
 	activeRequestsPerLogicalCPU = 4
 
 	defaultTCPListenAddr  = "127.0.0.1:12321"
@@ -175,8 +177,10 @@ func createMuxAndGRPCServer(host string, backend storage.BlobStorageBackend, fac
 
 	httpClient := &http.Client{
 		Transport: &http.Transport{
+			ForceAttemptHTTP2:   true,
 			MaxIdleConns:        maxConcurrentConnections,
 			MaxIdleConnsPerHost: maxConcurrentConnections, // default is 2 which is too small
+			MaxConnsPerHost:     MaxConnsPerHost,
 		},
 		Timeout: 10 * time.Minute,
 	}

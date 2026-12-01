@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/cirruslabs/omni-cache/pkg/protocols/builtin"
@@ -198,6 +200,10 @@ func newS3Backend(ctx context.Context, bucketName, prefix, s3Endpoint string) (s
 }
 
 func newS3Client(cfg aws.Config, s3Endpoint string) (*s3.Client, error) {
+	cfg.HTTPClient = awshttp.NewBuildableClient().WithTransportOptions(func(transport *http.Transport) {
+		transport.MaxConnsPerHost = server.MaxConnsPerHost // default is 2048
+	})
+
 	s3Endpoint = strings.TrimSpace(s3Endpoint)
 	if s3Endpoint == "" {
 		return s3.NewFromConfig(cfg), nil
