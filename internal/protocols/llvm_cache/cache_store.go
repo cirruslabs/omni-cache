@@ -5,21 +5,32 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/cirruslabs/omni-cache/pkg/stats"
 	"github.com/cirruslabs/omni-cache/pkg/storage"
 	urlproxy "github.com/cirruslabs/omni-cache/pkg/url-proxy"
+	"github.com/hashicorp/golang-lru/v2/expirable"
+	"golang.org/x/sync/singleflight"
+)
+
+const (
+	storedKeysSize = 100_000
+	storedKeysTTL  = time.Hour
 )
 
 type cacheStore struct {
-	backend storage.BlobStorageBackend
-	proxy   *urlproxy.Proxy
+	backend  storage.BlobStorageBackend
+	proxy    *urlproxy.Proxy
+	inflight singleflight.Group
+	stored   *expirable.LRU[string, struct{}]
 }
 
 func newCacheStore(backend storage.BlobStorageBackend, proxy *urlproxy.Proxy) *cacheStore {
 	return &cacheStore{
 		backend: backend,
 		proxy:   proxy,
+		stored:  expirable.NewLRU[string, struct{}](storedKeysSize, nil, storedKeysTTL),
 	}
 }
 
@@ -50,6 +61,7 @@ func (s *cacheStore) download(ctx context.Context, key string) ([]byte, error) {
 	for _, info := range infos {
 		var buffer bytes.Buffer
 		if err := s.proxy.DownloadToWriter(ctx, info, key, &buffer); err == nil {
+			s.stored.Add(key, struct{}{})
 			return buffer.Bytes(), nil
 		} else {
 			lastErr = err
@@ -63,6 +75,23 @@ func (s *cacheStore) download(ctx context.Context, key string) ([]byte, error) {
 }
 
 func (s *cacheStore) upload(ctx context.Context, key string, data []byte) error {
+	if _, ok := s.stored.Get(key); ok {
+		return nil
+	}
+	_, err, _ := s.inflight.Do(key, func() (any, error) {
+		if _, ok := s.stored.Get(key); ok {
+			return nil, nil
+		}
+		if err := s.put(ctx, key, data); err != nil {
+			return nil, err
+		}
+		s.stored.Add(key, struct{}{})
+		return nil, nil
+	})
+	return err
+}
+
+func (s *cacheStore) put(ctx context.Context, key string, data []byte) error {
 	if s.backend == nil {
 		return fmt.Errorf("storage backend is nil")
 	}
