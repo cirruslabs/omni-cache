@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cirruslabs/omni-cache/pkg/stats"
@@ -42,6 +43,7 @@ func (s *cacheStore) download(ctx context.Context, key string) ([]byte, error) {
 	// Pre-flight CacheInfo to surface ErrCacheNotFound consistently across backends.
 	if _, err := s.backend.CacheInfo(ctx, key, nil); err != nil {
 		if errors.Is(err, storage.ErrCacheNotFound) {
+			s.stored.Remove(key)
 			stats.Default().RecordCacheMiss()
 			return nil, storage.ErrCacheNotFound
 		}
@@ -61,7 +63,9 @@ func (s *cacheStore) download(ctx context.Context, key string) ([]byte, error) {
 	for _, info := range infos {
 		var buffer bytes.Buffer
 		if err := s.proxy.DownloadToWriter(ctx, info, key, &buffer); err == nil {
-			s.stored.Add(key, struct{}{})
+			if isCASKey(key) {
+				s.stored.Add(key, struct{}{})
+			}
 			return buffer.Bytes(), nil
 		} else {
 			lastErr = err
@@ -75,20 +79,35 @@ func (s *cacheStore) download(ctx context.Context, key string) ([]byte, error) {
 }
 
 func (s *cacheStore) upload(ctx context.Context, key string, data []byte) error {
-	if _, ok := s.stored.Get(key); ok {
-		return nil
+	if !isCASKey(key) {
+		return s.put(ctx, key, data)
 	}
-	_, err, _ := s.inflight.Do(key, func() (any, error) {
+	for attempt := 0; ; attempt++ {
 		if _, ok := s.stored.Get(key); ok {
+			return nil
+		}
+		_, err, _ := s.inflight.Do(key, func() (any, error) {
+			if _, ok := s.stored.Get(key); ok {
+				return nil, nil
+			}
+			if err := s.put(ctx, key, data); err != nil {
+				return nil, err
+			}
+			s.stored.Add(key, struct{}{})
 			return nil, nil
+		})
+		if err == nil || attempt > 0 || ctx.Err() != nil || !isContextError(err) {
+			return err
 		}
-		if err := s.put(ctx, key, data); err != nil {
-			return nil, err
-		}
-		s.stored.Add(key, struct{}{})
-		return nil, nil
-	})
-	return err
+	}
+}
+
+func isCASKey(key string) bool {
+	return strings.HasPrefix(key, casPrefix)
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (s *cacheStore) put(ctx context.Context, key string, data []byte) error {

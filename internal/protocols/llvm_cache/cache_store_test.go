@@ -173,3 +173,55 @@ func TestUploadAfterStoredKeyExpiresSendsPutAgain(t *testing.T) {
 
 	require.Equal(t, 2, backend.putsFor(key))
 }
+
+func TestKeyValueUploadsAreNotSkipped(t *testing.T) {
+	backend := newSlowMemoryBackend(t, 0)
+	store := newTestCacheStore(t, backend)
+
+	key := kvStorageKey([]byte("cache-key"))
+	require.NoError(t, store.upload(t.Context(), key, []byte("first")))
+	require.NoError(t, store.upload(t.Context(), key, []byte("second")))
+
+	require.Equal(t, 2, backend.putsFor(key))
+	data, err := store.download(t.Context(), key)
+	require.NoError(t, err)
+	require.Equal(t, []byte("second"), data)
+}
+
+func TestUploadAfterConfirmedMissSendsPutAgain(t *testing.T) {
+	backend := newSlowMemoryBackend(t, 0)
+	store := newTestCacheStore(t, backend)
+
+	key := casStorageKey("object")
+	require.NoError(t, store.upload(t.Context(), key, []byte("data")))
+
+	backend.mu.Lock()
+	delete(backend.objects, key)
+	backend.mu.Unlock()
+	_, err := store.download(t.Context(), key)
+	require.ErrorIs(t, err, storage.ErrCacheNotFound)
+
+	require.NoError(t, store.upload(t.Context(), key, []byte("data")))
+	require.Equal(t, 2, backend.putsFor(key))
+}
+
+func TestCanceledUploadDoesNotFailOtherCallers(t *testing.T) {
+	backend := newSlowMemoryBackend(t, 0)
+	backend.release = make(chan struct{})
+	store := newTestCacheStore(t, backend)
+
+	key := casStorageKey("object")
+	firstCtx, cancelFirst := context.WithCancel(t.Context())
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- store.upload(firstCtx, key, []byte("data")) }()
+	time.Sleep(50 * time.Millisecond)
+
+	secondErr := make(chan error, 1)
+	go func() { secondErr <- store.upload(t.Context(), key, []byte("data")) }()
+	time.Sleep(50 * time.Millisecond)
+
+	cancelFirst()
+	require.ErrorIs(t, <-firstErr, context.Canceled)
+	close(backend.release)
+	require.NoError(t, <-secondErr)
+}
