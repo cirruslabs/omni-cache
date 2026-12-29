@@ -175,6 +175,7 @@ func createMuxAndGRPCServer(host string, backend storage.BlobStorageBackend, fac
 
 	httpClient := &http.Client{
 		Transport: &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
 			MaxIdleConns:        maxConcurrentConnections,
 			MaxIdleConnsPerHost: maxConcurrentConnections, // default is 2 which is too small
 		},
